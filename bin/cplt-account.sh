@@ -22,7 +22,7 @@
 # =============================================================================
 set -uo pipefail
 
-CPLT_VERSION="1.0.0"
+CPLT_VERSION="1.0.1"
 H="${CPLT_HOME:-$HOME}"
 TODAY="$(date +%Y%m%d)"
 HBAK="$H/cplt-harden-backup-$TODAY"
@@ -38,6 +38,7 @@ BLOCK_AI=0
 WP_CLEANUP=0
 IN_REVIEW=0
 FINDINGS=0
+BLOCKN=0
 declare -A CATS=()
 CUR_CAT=""
 
@@ -115,11 +116,30 @@ act() {
 # Document roots: uapi (as user) -> cPanel userdata -> filesystem fallback
 # ---------------------------------------------------------------------------
 DOCROOTS=()
+declare -A DOMAIN_OF=()   # docroot -> first domain served from it (for the HTTP 500 check)
+# uapi DomainInfo domains_data -> "docroot<TAB>domain<TAB>ip", one line per domain
+domain_rows() {
+  have uapi || return 0
+  uapi DomainInfo domains_data --output=json 2>/dev/null | tr -d '\n' | sed 's/{/\n{/g' | awk '
+    function field(k,   re, v) {
+      re = "\"" k "\":\"[^\"]*\""
+      if (!match($0, re)) return ""
+      v = substr($0, RSTART + length(k) + 4, RLENGTH - length(k) - 5); gsub(/\\\//, "/", v); return v
+    }
+    { d = field("documentroot"); if (d != "") printf "%s\t%s\t%s\n", d, field("domain"), field("ip") }'
+}
+# this server's own addresses (hostname -I does not work in jailed shells)
+server_ips() {
+  { hostname -I 2>/dev/null; cat /var/cpanel/mainip 2>/dev/null; echo; domain_rows | cut -f3; } |
+    tr ' \t' '\n\n' | grep -E '^[0-9a-fA-F.:]+$' | sort -u | tr '\n' ' '
+}
 discover_docroots() {
-  local list="" d
-  if have uapi; then
-    list="$(uapi DomainInfo domains_data --output=json 2>/dev/null | grep -oE '"documentroot":"[^"]*"' | cut -d'"' -f4)"
-  fi
+  local list="" d dom
+  while IFS=$'\t' read -r d dom _; do
+    [ -n "$d" ] || continue
+    list="$list$d"$'\n'
+    [ -n "$dom" ] && [ -z "${DOMAIN_OF[$d]:-}" ] && DOMAIN_OF[$d]="$dom"
+  done <<< "$(domain_rows)"
   if [ -z "$list" ] && [ -d "/var/cpanel/userdata/$(id -un)" ]; then
     list="$(grep -h '^documentroot:' /var/cpanel/userdata/"$(id -un)"/* 2>/dev/null | awk '{print $2}')"
   fi
@@ -141,11 +161,11 @@ wpc()   { ( cd "$1" && timeout 120 wp --skip-plugins --skip-themes "${@:2}" 2>/d
 # Plain-language summary: what each finding means and the next step
 # ---------------------------------------------------------------------------
 print_advice() {
-  [ "${#CATS[@]}" -eq 0 ] && { say "  Nothing that needs action was found."; return 0; }
+  [ "${#CATS[@]}" -eq 0 ] && { say "  Nothing that needs action was found."; block_hint; return 0; }
   say "What this means and what to do:"
   local c
   for c in s_oom s_fpm s_maxch s_mem s_load s_mysql u_lve u_proc u_errlog \
-           t_login t_bots t_trap t_scan t_flood t_cron t_gap \
+           t_login t_xml t_bots t_trap t_scan t_flood t_cron t_gap \
            w_autoload w_transient w_cron w_as w_cache w_debug; do
     [ -n "${CATS[$c]:-}" ] || continue
     case "$c" in
@@ -165,6 +185,7 @@ print_advice() {
       t_login) say "  * Password-guessing bots hit wp-login.php and every attempt runs WordPress."
                say "      -> 'harden --apply --login-filter' refuses POSTs that do not come from the login page;"
                say "         at server level enable cPHulk/LFD/Imunify brute-force protection, and use 2FA.";;
+      t_xml)   say "  * Bots POST to xmlrpc.php (password guessing or pingback abuse). -> 'harden --apply' blocks xmlrpc.php (left open automatically when Jetpack is installed).";;
       t_bots)  say "  * SEO/scraper bots (MJ12bot, DotBot, Semrush ...) use CPU but bring no visitors. -> 'harden --apply' blocks them (search engines are not blocked).";;
       t_trap)  say "  * Crawlers loop through calendar/shop filter URLs that are never cached. -> 'harden --apply' answers 403 to bots on those URLs and adds robots.txt rules.";;
       t_scan)  say "  * Scanners look for .env/.git/backup files and WordPress renders a full 404 page for each. -> 'harden --apply' answers them with a cheap static 404.";;
@@ -179,8 +200,12 @@ print_advice() {
       w_debug) say "  * WP_DEBUG is on for a live site. -> set it to false in wp-config.php; it slows PHP and fills debug.log.";;
     esac
   done
-  if [ -n "${CATS[t_login]:-}${CATS[t_flood]:-}${CATS[t_scan]:-}" ]; then
-    say "  Block candidates above can be saved and blocked as root:"
+  block_hint
+  return 0
+}
+block_hint() {
+  if [ "$BLOCKN" -gt 0 ]; then
+    say "  $BLOCKN block candidate(s) are listed above. Review them, then block as root:"
     say "      grep '^  BLOCK ' REPORT | sed 's/^  BLOCK //' > ips.txt && cplt-root.sh --block-ips ips.txt"
   fi
   return 0
@@ -236,8 +261,10 @@ cmd_usage() {
 
   cat_section u_proc "Busiest processes of this account"
   local out pid cpu rss et args
-  out="$(ps -u "$me" -o pid=,pcpu=,rss=,etimes=,args= --sort=-pcpu 2>/dev/null | head -15)"
-  if [ -z "$out" ]; then info "process list not available"; else
+  # leave out this script and the commands it runs for this list
+  out="$(ps -u "$me" -o pid=,pcpu=,rss=,etimes=,args= --sort=-pcpu 2>/dev/null |
+         grep -vE 'cplt-account\.sh|bash -s -- |[0-9] ps -u |[0-9] head -[0-9]+$|[0-9] grep -vE ' | head -15)"
+  if [ -z "$out" ]; then info "no busy processes (or the process list is not available)"; else
     printf '  %7s %5s %8s %8s  %s\n' PID CPU% RSS SECONDS COMMAND
     while read -r pid cpu rss et args; do
       [ -n "$pid" ] || continue
@@ -262,7 +289,7 @@ cmd_usage() {
 # wp - heavy WordPress parts (read-only)
 # ---------------------------------------------------------------------------
 wp_load_checks() { # docroot
-  local d="$1" pre bytes cnt name size total expired over hooks pend failed rows x
+  local d="$1" pre bytes cnt name size total expired over oldest hooks pend failed rows x
   pre="$(wpc "$d" db prefix)"
   if [ -z "$pre" ] || ! [[ "$pre" =~ ^[A-Za-z0-9_]+$ ]]; then info "wp-cli cannot read this site (database down or wp-config error)"; return; fi
   info "WordPress $(wpc "$d" core version), $(wpc "$d" plugin list --status=active --field=name | sed '/^$/d' | wc -l) active plugins"
@@ -289,9 +316,14 @@ wp_load_checks() { # docroot
   CUR_CAT=w_cron
   x="$(wpc "$d" cron event list --fields=hook,next_run_gmt --format=csv)"
   if [ -n "$x" ]; then
-    read -r total over <<< "$(printf '%s\n' "$x" | awk -F, -v lim="$(date -u -d '-1 hour' '+%F %T')" 'NR>1 && NF {t++; if ($2 < lim) o++} END {print t+0, o+0}')"
-    say "    WP-Cron: $total scheduled events, $over overdue by more than 1 hour"
-    [ "$over" -ge 20 ] && hit "WP-Cron backlog: $over events are overdue (cron does not run, or jobs fail/time out)"
+    IFS=$'\t' read -r total over oldest <<< "$(printf '%s\n' "$x" | awk -F, -v lim="$(date -u -d '-1 hour' '+%F %T')" '
+      NR > 1 && NF { t++; if ($2 < lim) { o++; if (old == "" || $2 < old) { old = $2; oh = $1 } } }
+      END { printf "%d\t%d\t%s\n", t, o, (o ? oh " was due " old " UTC" : "") }')"
+    say "    WP-Cron: $total scheduled events, $over overdue by more than 1 hour${oldest:+ (oldest: $oldest)}"
+    if [ "$over" -ge 20 ]; then hit "WP-Cron backlog: $over events are overdue (cron does not run, or jobs fail/time out)"
+    elif [ "$total" -ge 5 ] && [ "$over" -eq "$total" ]; then
+      hit "none of the $total WP-Cron events ran on time: WP-Cron is not running (no visitors and no system cron, or DISABLE_WP_CRON without a cron job)"
+    fi
     [ "$total" -ge 1000 ] && hit "$total WP-Cron events: a plugin schedules the same job over and over (the cron list is autoloaded)"
     hooks="$(printf '%s\n' "$x" | awk -F, 'NR>1 && NF {print $1}' | sort | uniq -c | sort -rn | head -5)"
     say "    most scheduled hooks:"; printf '%s\n' "$hooks" | sed 's/^/     /'
@@ -398,7 +430,8 @@ BEGIN {
     m = int(t / 60)
     if (LM[ip] != m) { LM[ip] = m; CM[ip] = 0 }
     if (++CM[ip] > MAXPM[ip]) MAXPM[ip] = CM[ip]
-    if (q != "" && q ~ trapre || lpath ~ /\/events\/(photo|list|summary|day|week|month|featured|category)\//) {
+    # wp-admin list screens use orderby= too: those are editors, not crawlers
+    if (lpath !~ /\/wp-admin\// && (q != "" && q ~ trapre || lpath ~ /\/events\/(photo|list|summary|day|week|month|featured|category)\//)) {
       CRAWL[ip]++; TRAPN++; if (!(ip in CUA)) CUA[ip] = ua
     }
   }
@@ -459,7 +492,10 @@ END {
     if (PROBE[k] >= 10) why = why sprintf("; vulnerability scanner (%d probes)", PROBE[k])
     if (XML[k] >= 20)   why = why sprintf("; xmlrpc abuse (%d POSTs)", XML[k])
     if (REFS[k] >= 50)  why = why sprintf("; referrer spam (%d hits)", REFS[k])
-    if (MAXPM[k] >= 40 && !goodbot(IPUA[k])) why = why sprintf("; flood (%d req/min)", MAXPM[k])
+    if (MAXPM[k] >= 40 && !goodbot(IPUA[k])) {
+      why = why sprintf("; flood (%d req/min)", MAXPM[k])
+      printf "FLOOD\t%d\t%s\t%d\t%s\n", IPN[k], k, MAXPM[k], IPUA[k]
+    }
     if (why != "") printf "BLOCK\t%s\t%s\n", k, substr(why, 3)
   }
   for (k in RL) if (RL[k] >= 100 && RLN[k] >= 10 && !(k in RSAFE))
@@ -498,7 +534,8 @@ cmd_traffic() {
   TTMP="$(mktemp)" || return 1
   printf '%s\n' "${files[@]}" | traffic_stream |
     awk -v CUTOFF="$cutoff" -v GAPMIN=15 -v BADBOTS="$BAD_BOTS" -v TOOLS="$SCAN_TOOLS" -v TRAPQS="$TRAP_QS" \
-        -v ALLOW="${CPLT_ALLOW:-} $(hostname -I 2>/dev/null)" "$TRAFFIC_AWK" > "$TTMP"
+        -v ALLOW="${CPLT_ALLOW:-} $(server_ips)" "$TRAFFIC_AWK" > "$TTMP"
+  BLOCKN="$(awk -F'\t' '$1=="BLOCK"' "$TTMP" | wc -l)"
 
   total="$(tval TOT 2)"; dyn="$(tval TOT 3)"; first="$(tval TOT 4)"; last="$(tval TOT 5)"
   [ "${total:-0}" -gt 0 ] || { say "  no requests in the selected period"; rm -f "$TTMP"; return 0; }
@@ -526,9 +563,10 @@ cmd_traffic() {
   say "  top IPs:"
   tsel LOGIN | head -10 | while IFS=$'\t' read -r n x y; do printf '    %6d  %-39s %.60s\n' "$n" "$x" "$y"; done
 
-  section "xmlrpc.php POSTs"
+  cat_section t_xml "xmlrpc.php POSTs"
   n="$(tsel XML | awk -F'\t' '{s+=$1} END {print s+0}')"
   say "  $n POSTs from $(tsel XML | wc -l) IPs"
+  [ "$n" -ge 50 ] && hit "$n POSTs to xmlrpc.php: each one runs WordPress (password guessing or pingback abuse)"
   tsel XML | head -5 | while IFS=$'\t' read -r n x; do printf '    %6d  %s\n' "$n" "$x"; done
 
   cat_section t_bots "Aggressive SEO / scraper bots"
@@ -551,12 +589,12 @@ cmd_traffic() {
   [ "${x:-0}" -ge 20 ] && [ "${y:-0}" -ge 10000 ] && hit "404 pages are rendered by WordPress (${y} bytes each): every probe runs PHP"
   tsel PROBE | awk -F'\t' '$1>=5' | head -10 | while IFS=$'\t' read -r n x y; do printf '    %6d  %-39s %.60s\n' "$n" "$x" "$y"; done
 
-  cat_section t_flood "Floods and referrer spam"
+  cat_section t_flood "Floods and referrer spam (IPs that logged in to WordPress are not counted)"
   # here-strings (not pipes) so hit() counts in this shell
   while IFS=$'\t' read -r n x y z; do
     [ -n "$n" ] || continue
     hit "$(printf '%3d req/min from %s (%d requests in total) %.60s' "$y" "$x" "$n" "$z")"
-  done <<< "$(tsel IP | awk -F'\t' '$3>=40' | head -10)"
+  done <<< "$(tsel FLOOD | head -10)"
   while IFS=$'\t' read -r n x y; do
     [ -n "$n" ] || continue
     hit "referrer spam: $x sent $n homepage requests with fake referrers ($y)"
@@ -610,7 +648,8 @@ write_block() {
   fi
   if [ -f "$f" ] && cmp -s "$tmp" "$f"; then rm -f "$tmp"; return 0; fi
   backup_once "$f"
-  [ -f "$f" ] || { : > "$f" && chmod 644 "$f"; }
+  # remember files we create, so --undo can delete them again instead of leaving them empty
+  [ -f "$f" ] || { : > "$f" && chmod 644 "$f" && state_add "created $f"; }
   cat "$tmp" > "$f"; rm -f "$tmp"
 }
 remove_block() { # FILE
@@ -704,7 +743,12 @@ EOF
 }
 
 # returns 0 if the site answers HTTP 500 (used to roll back a bad .htaccess)
-site_url() { local d="$1" u=""; is_wp "$d" && have wp && u="$(wpc "$d" option get home)"; printf '%s' "$u"; }
+site_url() { # WordPress home URL, else the first domain cPanel serves from this folder
+  local d="$1" u=""
+  is_wp "$d" && have wp && u="$(wpc "$d" option get home)"
+  [ -z "$u" ] && [ -n "${DOMAIN_OF[$d]:-}" ] && u="https://${DOMAIN_OF[$d]}"
+  printf '%s' "$u"
+}
 http_code() { have curl || { echo 000; return; }; curl -sk -o /dev/null -w '%{http_code}' --max-time 20 "$1/"; }
 
 harden_htaccess() {
@@ -797,6 +841,10 @@ harden_undo() {
       while read -r f d; do
         [ "$f" = wpcron ] && [ -d "$d" ] && act "remove DISABLE_WP_CRON from $(rel "$d")/wp-config.php" \
           bash -c "cd '$d' && wp config delete DISABLE_WP_CRON --skip-plugins --skip-themes >/dev/null 2>&1"
+        # a file harden created that holds nothing but our block: delete it
+        if [ "$f" = created ] && [ -f "$d" ] && [ -z "$(strip_block "$d" | tr -d '[:space:]')" ]; then
+          act "delete $(rel "$d") (created by harden)" rm -f "$d"
+        fi
       done < "$st"
       act "forget $tag-harden state" rm -f "$st"
     fi

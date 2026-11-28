@@ -41,6 +41,10 @@ make_log() {
          for (j = 0; j < 12; j++) { s += 2; L("192.0.2.50", s, "POST /wp-login.php", 200, 6451, "https://site.example/wp-login.php", CH) }
          s += 2; L("192.0.2.50", s, "POST /wp-login.php", 302, 0, "https://site.example/wp-login.php", CH)
          s += 2; L("192.0.2.50", s, "GET /wp-admin/index.php", 200, 9000, "-", CH)
+         # the admin works fast in wp-admin (sorted lists use orderby=): not a flood, not a crawler
+         s += 1; for (j = 0; j < 45; j++) L("192.0.2.50", s, "GET /wp-admin/edit.php?post_type=page&orderby=title", 200, 9000, "-", CH)
+         # xmlrpc abuse: 60 POSTs
+         for (j = 0; j < 60; j++) { s += 1; L("203.0.113.30", s, "POST //xmlrpc.php", 200, 400, "-", "Mozilla/5.0 (compatible; CMS-Checker/1.0)") }
          # MJ12bot on calendar URLs (400)
          for (j = 0; j < 400; j++) { s += 3; L("203.0.113.20", s, "GET /events/photo/2026-05-1" j % 10 "/page/" j "/?eventDisplay=past&ical=1", 200, 27000, "-", "Mozilla/5.0 (compatible; MJ12bot/v1.4.8; http://mj12bot.com/)") }
          # scanner: 25 probes, WordPress-rendered 404s
@@ -80,7 +84,7 @@ case "$a" in
   *) exit 1 ;;
 esac'
 stub ps 'case "$*" in
-  *"-u "*) printf "  4242 85.0 262144 900 /opt/cpanel/ea-php82/root/usr/bin/php-cgi wp-cron.php\n  4243 1.0 2048 5 bash\n" ;;
+  *"-u "*) printf "  4242 85.0 262144 900 /opt/cpanel/ea-php82/root/usr/bin/php-cgi wp-cron.php\n  4243 1.0 2048 5 bash\n  4244 0.0 3000 1 bash cplt-account.sh review --days 2\n  4245 0.0 900 0 head -15\n" ;;
   *user:32*) printf "alice 50.0 524288 php-fpm: pool alice_example\nalice 30.0 524288 php-fpm: pool alice_example\nbob 5.0 102400 php-fpm: pool bob_example\nmysql 20.0 2097152 /usr/sbin/mysqld\n" ;;
   *rss=,args=*) printf "524288 php-fpm: pool alice_example\n524288 php-fpm: pool alice_example\n102400 php-fpm: pool bob_example\n2097152 /usr/sbin/mysqld\n" ;;
 esac'
@@ -111,6 +115,11 @@ check "calendar crawl trap flagged"           "grep -q 'looping through calendar
 check "duplicate WP-Cron flagged"             "grep -q 'WP-Cron runs twice' <<< \"\$out\""
 check "30 min log gap found"                  "grep -qE '\(3[0-9] min\)' <<< \"\$out\""
 check "summary explains findings"             "grep -q 'What this means and what to do' <<< \"\$out\""
+check "logged-in admin is not a flood"        "! grep -q 'req/min from 192.0.2.50 ' <<< \"\$out\""
+check "wp-admin orderby is not a crawl trap"  "! sed -n '/^==== Crawl traps/,/^==== Vuln/p' <<< \"\$out\" | grep -q '192.0.2.50'"
+check "xmlrpc abuse flagged with advice"      "grep -q '60 POSTs to xmlrpc.php' <<< \"\$out\" && grep -q 'harden --apply. blocks xmlrpc.php' <<< \"\$out\""
+check "xmlrpc IP is a candidate"              "grep -qE '^  BLOCK 203\.0\.113\.30 # cplt xmlrpc abuse \(60 POSTs\)' <<< \"\$out\""
+check "block hint counts candidates"          "grep -qE 'block candidate\(s\) are listed above' <<< \"\$out\""
 outa="$(CPLT_ALLOW=192.0.2.10 bash "$ENGINE" traffic --log "$T/access.log" 2>&1)"
 check "allowlist respected"                   "grep -q 'BLOCK 192.0.2.99 ' <<< \"\$outa\" && ! grep -q 'BLOCK 192.0.2.10 ' <<< \"\$outa\""
 out2="$(bash "$ENGINE" traffic --log "$T/access.log.gz" 2>&1)"
@@ -130,6 +139,7 @@ check "LVE CPU at 95% flagged"                "grep -q '\[!\] CPU Usage: 95 of 1
 check "memory below limit shown, not flagged" "grep -qE '^  Physical Memory Usage +300 of 1024 \(29%\)' <<< \"\$out\""
 check "disk usage ignored"                    "! grep -q 'Disk Usage' <<< \"\$out\""
 check "long-running PHP flagged"              "grep -q 'PHP process 4242 has been running for 15 min' <<< \"\$out\""
+check "own script left out of process list"   "grep -qE '^ +4243 ' <<< \"\$out\" && ! grep -qE '^ +424[45] ' <<< \"\$out\""
 check "huge error_log flagged"                "grep -qE '\[!\] .*public_html/error_log' <<< \"\$out\""
 check "usage advice printed"                  "grep -q '508 Resource Limit Reached' <<< \"\$out\""
 
@@ -140,6 +150,7 @@ check "autoload size flagged"                 "grep -q 'autoloaded options: 1220
 check "biggest autoloaded option listed"      "grep -qE '585 KB +rewrite_rules' <<< \"\$out\""
 check "expired transients flagged"            "grep -q '5000 expired transients' <<< \"\$out\""
 check "cron backlog flagged"                  "grep -q 'WP-Cron backlog: 30 events are overdue' <<< \"\$out\""
+check "oldest overdue cron event shown"       "grep -q 'oldest: wc_cleanup was due 2026-01-01 00:00:00 UTC' <<< \"\$out\""
 check "Action Scheduler backlog flagged"      "grep -q 'Action Scheduler backlog: 350' <<< \"\$out\" && grep -q 'table has 800000 rows' <<< \"\$out\""
 check "missing page cache flagged"            "grep -q 'no page cache found' <<< \"\$out\""
 check "WP_DEBUG flagged"                      "grep -q 'WP_DEBUG is on' <<< \"\$out\""
@@ -201,7 +212,10 @@ check "undo removes .htaccess rules"          "! grep -q 'cplt-harden' '$W/.htac
 check "undo keeps WordPress rules intact"     "[ \"\$(cat '$W/.htaccess')\" = \"\$(printf '# BEGIN WordPress\nRewriteRule . /index.php [L]\n# END WordPress')\" ]"
 check "undo removes uploads rules"            "! grep -q 'cplt-harden' '$W/wp-content/uploads/.htaccess'"
 check "undo removes mu-plugin"                "[ ! -e '$W/wp-content/mu-plugins/cplt-robots.php' ]"
-check "undo removes robots rules"             "! grep -q 'cplt-harden' '$H/addon.example/robots.txt'"
+check "undo removes robots rules"             "! grep -q 'cplt-harden' '$H/addon.example/robots.txt' 2>/dev/null"
+check "undo deletes robots.txt it created"    "[ ! -e '$H/addon.example/robots.txt' ]"
+check "undo deletes uploads .htaccess it created" "[ ! -e '$W/wp-content/uploads/.htaccess' ]"
+check "undo keeps files that existed before"  "[ -f '$W/.htaccess' ]"
 # rules left by cpanel-malware-toolkit 1.1.0 (whose harden moved here)
 printf '# BEGIN cpmt-harden (old)\nRewriteRule .* - [F,L]\n# END cpmt-harden\n# BEGIN WordPress\n# END WordPress\n' > "$W/.htaccess"
 mkdir -p "$W/wp-content/mu-plugins"; echo '<?php // old' > "$W/wp-content/mu-plugins/cpmt-robots.php"
@@ -209,6 +223,20 @@ out="$(bash "$ENGINE" harden 2>&1)"
 check "old cpmt-harden rules reported"        "grep -q 'old cpanel-malware-toolkit rules' <<< \"\$out\""
 bash "$ENGINE" harden --undo --apply >/dev/null 2>&1
 check "undo removes old cpmt-harden rules"    "! grep -q 'cpmt-harden' '$W/.htaccess' && grep -q '^# BEGIN WordPress' '$W/.htaccess' && [ ! -e '$W/wp-content/mu-plugins/cpmt-robots.php' ]"
+
+echo "# uapi domains: server IP never a candidate, HTTP 500 rollback on non-WordPress sites"
+STUB2="$T/stub2"; mkdir -p "$STUB2"
+printf '#!/usr/bin/env bash\ncase "$*" in\n  *DomainInfo*) printf "%%s" %s ;;\n  *) exit 1 ;;\nesac\n' \
+  "'{\"result\":{\"data\":{\"main_domain\":{\"documentroot\":\"$H/public_html\",\"domain\":\"site.example\",\"ip\":\"192.0.2.99\"},\"addon_domains\":[{\"documentroot\":\"$H/addon.example\",\"domain\":\"addon.example\",\"ip\":\"192.0.2.99\"}]}}}'" > "$STUB2/uapi"
+# curl: first call (before the change) 200, then 500
+printf '#!/usr/bin/env bash\nn=$(cat "%s/curl.n" 2>/dev/null || echo 0); echo $((n+1)) > "%s/curl.n"\n[ "$n" -eq 0 ] && printf 200 || printf 500\n' "$T" "$T" > "$STUB2/curl"
+chmod +x "$STUB2/uapi" "$STUB2/curl"
+out="$(PATH="$STUB2:$PATH" bash "$ENGINE" traffic --log "$T/access.log" 2>&1)"
+check "server's own IP (from uapi) not listed" "! grep -q 'BLOCK 192.0.2.99 ' <<< \"\$out\" && ! grep -q 'req/min from 192.0.2.99 ' <<< \"\$out\" && grep -q 'BLOCK 192.0.2.10 ' <<< \"\$out\""
+build; rm -f "$H/public_html/wp-config.php"   # two non-WordPress sites
+out="$(PATH="$STUB2:$PATH" bash "$ENGINE" harden --apply 2>&1)"
+check "non-WP site: HTTP 500 rolls rules back" "grep -q 'https://addon.example returned HTTP 500 after the change - rules removed' <<< \"\$out\" && ! grep -q 'cplt-harden' '$H/addon.example/.htaccess'"
+bash "$ENGINE" harden --undo --apply >/dev/null 2>&1
 
 echo "# cplt-root.sh --block-ips (stub csf)"
 cat > "$T/ips.txt" <<'EOF'

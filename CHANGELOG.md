@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.1
+
+Fixes from the first run on a live cPanel server (jailed shell).
+
+- `traffic`: an IP that logged in to WordPress is no longer reported as a flood (block
+  candidates already skipped it); wp-admin list screens (`orderby=`) no longer count as
+  crawl traps.
+- `traffic`: 50+ xmlrpc.php POSTs are now a finding with advice; the summary says how many
+  block candidates there are whenever there are any.
+- The server's own IPs are taken from cPanel's domain list too (`hostname -I` does not
+  work in jailed shells), so they are never block candidates.
+- `harden`: the HTTP 500 check and rollback now also cover non-WordPress sites (URL from
+  cPanel's domain list).
+- `harden --undo`: files that harden created (`robots.txt`, `uploads/.htaccess`) are
+  deleted again instead of being left empty.
+- `wp`: shows the oldest overdue WP-Cron event, and reports when none of the events ran on
+  time (WP-Cron not running at all).
+- `usage`: the toolkit's own processes are left out of the process list.
+
+
 ## 1.0.0
 
 First release as a separate project. `traffic`, `harden`, the block-candidate merger and
