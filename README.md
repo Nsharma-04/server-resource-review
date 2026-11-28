@@ -51,7 +51,7 @@ next command to run.
 ### 1. Inside one account (cPanel > Terminal, or SSH)
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/Nsharma-04/cpanel-load-toolkit/main/bin/cplt-account.sh
+curl -fsSLO https://raw.githubusercontent.com/Nsharma-04/server-resource-review/main/bin/cplt-account.sh
 bash cplt-account.sh review --days 2      # read-only
 bash cplt-account.sh harden               # shows the changes it would make
 bash cplt-account.sh harden --apply
@@ -61,7 +61,7 @@ bash cplt-account.sh harden --undo --apply   # revert everything
 ### 2. As root, for a reseller, some accounts or the whole server
 
 ```bash
-git clone https://github.com/Nsharma-04/cpanel-load-toolkit.git && cd cpanel-load-toolkit
+git clone https://github.com/Nsharma-04/server-resource-review.git && cd server-resource-review
 bin/cplt-root.sh server                               # PHP-FPM vs RAM, OOM kills, top users
 bin/cplt-root.sh --reseller RESELLER review --days 2  # every account + server, one folder
 bin/cplt-root.sh --users user1,user2 harden           # dry-run, then add --apply
