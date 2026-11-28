@@ -1,0 +1,17 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: no process substitution (jailed shells have no /dev/fd)
+        run: |
+          if grep -nE '[<>]\(' bin/*.sh; then
+            echo "::error::bash process substitution found in bin/ - it fails in CageFS/jailshell. Use a here-string or a temp file."
+            exit 1
+          fi
+      - name: shellcheck
+        run: shellcheck -S warning bin/*.sh tests/*.sh
+      - name: tests
+        run: bash tests/run-tests.sh
